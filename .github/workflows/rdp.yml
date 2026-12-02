@@ -1,5 +1,5 @@
 
-name: Hardened Tailscale RDP
+name: Hardened Tailscale RDP - Automatic Windows Setup
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ jobs:
     steps:
 
       # ============================================================
-      # 1. Configure secure Windows RDP
+      # 1. CONFIGURE WINDOWS RDP
       # ============================================================
       - name: Configure Secure RDP
         shell: pwsh
@@ -32,39 +32,39 @@ jobs:
             -Value 0 `
             -Force
 
-          # Require Network Level Authentication
+          # Enable Network Level Authentication
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "UserAuthentication" `
             -Value 1 `
             -Force
 
-          # Require TLS security layer
+          # Require TLS
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "SecurityLayer" `
             -Value 2 `
             -Force
 
-          # Require strong RDP encryption
+          # Require strong encryption
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "MinEncryptionLevel" `
             -Value 3 `
             -Force
 
-          # Disable standard RDP firewall rules
+          # Remove old custom firewall rule
+          Remove-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -ErrorAction SilentlyContinue
+
+          # Disable default broad RDP firewall rules
           Get-NetFirewallRule `
             -DisplayGroup "Remote Desktop" `
             -ErrorAction SilentlyContinue |
             Disable-NetFirewallRule -ErrorAction SilentlyContinue
 
-          # Remove previous custom firewall rule
-          Remove-NetFirewallRule `
-            -DisplayName "RDP-Tailscale" `
-            -ErrorAction SilentlyContinue
-
-          # Allow RDP only from Tailscale address range
+          # Permit RDP from Tailscale address range
           New-NetFirewallRule `
             -DisplayName "RDP-Tailscale" `
             -Direction Inbound `
@@ -74,14 +74,13 @@ jobs:
             -RemoteAddress "100.64.0.0/10" `
             -Profile Any
 
-          # Restart Remote Desktop service
-          Restart-Service -Name TermService -Force
+          Restart-Service TermService -Force
 
-          Write-Host "Secure RDP configuration completed."
+          Write-Host "RDP configuration completed."
 
 
       # ============================================================
-      # 2. Create non-administrator RDP account
+      # 2. CREATE RDP USER
       # ============================================================
       - name: Create RDP User
         shell: pwsh
@@ -92,10 +91,10 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           if (-not $env:RDP_PASSWORD) {
-              throw "RDP_PASSWORD GitHub secret is missing."
+              throw "RDP_PASSWORD secret is missing."
           }
 
-          # Mask password in GitHub Actions logs
+          # Hide password in logs
           Write-Output "::add-mask::$env:RDP_PASSWORD"
 
           $securePass = ConvertTo-SecureString `
@@ -103,7 +102,7 @@ jobs:
             -AsPlainText `
             -Force
 
-          # Remove existing RDP account if present
+          # Remove old account if present
           $existingUser = Get-LocalUser `
             -Name "RDP" `
             -ErrorAction SilentlyContinue
@@ -116,22 +115,22 @@ jobs:
           New-LocalUser `
             -Name "RDP" `
             -Password $securePass `
-            -Description "Temporary RDP user for Tailscale access" `
+            -Description "Temporary Tailscale RDP user" `
             -AccountNeverExpires `
             -PasswordNeverExpires `
             -UserMayNotChangePassword
 
-          # Add user to Remote Desktop Users only
+          # Grant Remote Desktop access
           Add-LocalGroupMember `
             -Group "Remote Desktop Users" `
             -Member "RDP"
 
-          # Verify account exists
-          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+          # Verify user exists
+          if (-not (Get-LocalUser -Name "RDP")) {
               throw "RDP user creation failed."
           }
 
-          # Verify user is NOT an administrator
+          # Verify user is not an administrator
           $adminMember = Get-LocalGroupMember `
             -Group "Administrators" `
             -ErrorAction SilentlyContinue |
@@ -140,16 +139,104 @@ jobs:
             }
 
           if ($adminMember) {
-              throw "Security check failed: RDP user is an Administrator."
+              throw "RDP user must not be an administrator."
           }
 
           Write-Host "RDP user created successfully."
-          Write-Host "Username: RDP"
-          Write-Host "Password: [HIDDEN]"
 
 
       # ============================================================
-      # 3. Install Tailscale
+      # 3. INSTALL WINDOWS SOFTWARE AUTOMATICALLY
+      # ============================================================
+      - name: Install Windows Software Silently
+        shell: pwsh
+        run: |
+
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "Preparing automatic software installation..."
+
+          # Locate Windows Package Manager
+          $wingetCommand = Get-Command winget.exe `
+            -ErrorAction SilentlyContinue
+
+          if (-not $wingetCommand) {
+              $wingetPath = "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe"
+
+              if (Test-Path $wingetPath) {
+                  $wingetCommand = $wingetPath
+              }
+              else {
+                  throw "Windows Package Manager (winget) is unavailable."
+              }
+          }
+
+          $winget = $wingetCommand.Source
+
+          # ========================================================
+          # ADD OR REMOVE SOFTWARE IDS HERE
+          # ========================================================
+
+          $software = @(
+              "Google.Chrome",
+              "Mozilla.Firefox",
+              "VideoLAN.VLC",
+              "7zip.7zip",
+              "Notepad++.Notepad++",
+              "voidtools.Everything",
+              "Microsoft.PowerToys",
+              "Git.Git"
+          )
+
+          # ========================================================
+          # INSTALL EACH APPLICATION
+          # ========================================================
+
+          $failedApps = @()
+
+          foreach ($app in $software) {
+
+              Write-Host ""
+              Write-Host "======================================"
+              Write-Host "Installing: $app"
+              Write-Host "======================================"
+
+              & $winget install `
+                --id $app `
+                --exact `
+                --silent `
+                --accept-package-agreements `
+                --accept-source-agreements `
+                --disable-interactivity
+
+              $exitCode = $LASTEXITCODE
+
+              if ($exitCode -eq 0 -or $exitCode -eq 3010) {
+                  Write-Host "$app installed successfully."
+              }
+              else {
+                  Write-Warning "$app installation failed. Exit code: $exitCode"
+                  $failedApps += $app
+              }
+          }
+
+          Write-Host ""
+          Write-Host "Software installation finished."
+
+          if ($failedApps.Count -gt 0) {
+              Write-Host "Failed applications:"
+              $failedApps | ForEach-Object {
+                  Write-Host $_
+              }
+
+              throw "One or more software installations failed."
+          }
+
+          Write-Host "All requested applications installed successfully."
+
+
+      # ============================================================
+      # 4. INSTALL TAILSCALE
       # ============================================================
       - name: Install Tailscale
         shell: pwsh
@@ -170,17 +257,17 @@ jobs:
             -OutFile $installerPath
 
           if (-not (Test-Path $installerPath)) {
-              throw "Tailscale installer download failed."
+              throw "Tailscale download failed."
           }
 
           # Verify installer signature
           $signature = Get-AuthenticodeSignature $installerPath
 
           if ($signature.Status -ne "Valid") {
-              throw "Tailscale installer signature verification failed."
+              throw "Tailscale installer signature is invalid."
           }
 
-          Write-Host "Installing Tailscale..."
+          Write-Host "Installing Tailscale silently..."
 
           $process = Start-Process `
             -FilePath "msiexec.exe" `
@@ -189,8 +276,8 @@ jobs:
             -PassThru `
             -NoNewWindow
 
-          if ($process.ExitCode -ne 0) {
-              throw "Tailscale installation failed with exit code $($process.ExitCode)"
+          if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Tailscale installation failed: $($process.ExitCode)"
           }
 
           Remove-Item $installerPath -Force
@@ -200,7 +287,7 @@ jobs:
             "Tailscale\tailscale.exe"
 
           if (-not (Test-Path $tailscale)) {
-              throw "Tailscale executable was not found."
+              throw "Tailscale executable not found."
           }
 
           & $tailscale version
@@ -209,7 +296,7 @@ jobs:
 
 
       # ============================================================
-      # 4. Connect runner to Tailscale
+      # 5. CONNECT TO TAILSCALE
       # ============================================================
       - name: Connect Tailscale
         shell: pwsh
@@ -227,15 +314,12 @@ jobs:
               throw "TAILSCALE_AUTH_KEY secret is missing."
           }
 
-          # Hide authentication key in logs
+          # Mask authentication key
           Write-Output "::add-mask::$env:TAILSCALE_AUTH_KEY"
 
           Write-Host "Connecting to Tailscale..."
 
-          # IMPORTANT:
-          # This must be a Tailscale device Auth Key,
-          # NOT a Tailscale API access key.
-
+          # Use a Tailscale device Auth Key, NOT an API key
           & $tailscale up `
             --auth-key="$env:TAILSCALE_AUTH_KEY" `
             --hostname="gh-rdp-$env:GITHUB_RUN_ID"
@@ -260,22 +344,18 @@ jobs:
                   break
               }
 
-              Write-Host "Waiting for Tailscale IP... $i/20"
-
+              Write-Host "Waiting for IP... $i/20"
               Start-Sleep -Seconds 3
           }
 
           if (-not $tsIP) {
-              & $tailscale status
               throw "Tailscale IP was not assigned."
           }
 
-          # Verify Tailscale CGNAT address
           if ($tsIP -notmatch '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.') {
               throw "Unexpected Tailscale IPv4 address: $tsIP"
           }
 
-          # Save IP for later workflow steps
           "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
           Write-Host "Tailscale connection established."
@@ -283,7 +363,7 @@ jobs:
 
 
       # ============================================================
-      # 5. Verify secure RDP configuration
+      # 6. SECURITY VERIFICATION
       # ============================================================
       - name: Security Verification
         shell: pwsh
@@ -298,7 +378,7 @@ jobs:
             'HKLM:\System\CurrentControlSet\Control\Terminal Server'
 
           if ($rdpEnabled.fDenyTSConnections -ne 0) {
-              throw "RDP is not enabled."
+              throw "RDP is disabled."
           }
 
           # Check NLA and TLS
@@ -306,23 +386,19 @@ jobs:
             'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
 
           if ($rdpConfig.UserAuthentication -ne 1) {
-              throw "NLA is NOT enabled."
+              throw "NLA is not enabled."
           }
 
           if ($rdpConfig.SecurityLayer -ne 2) {
-              throw "TLS security layer is NOT enabled."
+              throw "TLS is not enabled."
           }
 
           if ($rdpConfig.MinEncryptionLevel -ne 3) {
-              throw "Strong RDP encryption is NOT enabled."
+              throw "Strong RDP encryption is not enabled."
           }
 
-          # Check RDP user
-          $rdpUser = Get-LocalUser `
-            -Name "RDP" `
-            -ErrorAction SilentlyContinue
-
-          if (-not $rdpUser) {
+          # Check RDP account
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
               throw "RDP user does not exist."
           }
 
@@ -335,16 +411,16 @@ jobs:
             }
 
           if ($isAdmin) {
-              throw "RDP user has Administrator privileges."
+              throw "RDP user has administrator privileges."
           }
 
-          # Check Tailscale firewall rule
+          # Check firewall rule
           $firewallRule = Get-NetFirewallRule `
             -DisplayName "RDP-Tailscale" `
             -ErrorAction SilentlyContinue
 
-          if (-not $firewallRule) {
-              throw "Tailscale RDP firewall rule is missing."
+          if (-not $firewallRule -or $firewallRule.Enabled -ne "True") {
+              throw "Tailscale firewall rule is missing or disabled."
           }
 
           # Check RDP port
@@ -373,17 +449,16 @@ jobs:
           Write-Host "=========================================="
           Write-Host "       SECURITY CHECK PASSED"
           Write-Host "=========================================="
-          Write-Host "NLA:              ENABLED"
-          Write-Host "TLS RDP Layer:    ENABLED"
+          Write-Host "NLA:               ENABLED"
+          Write-Host "TLS RDP:           ENABLED"
           Write-Host "Strong Encryption: ENABLED"
-          Write-Host "RDP User:         NON-ADMINISTRATOR"
-          Write-Host "Firewall:         TAILSCALE RULE CONFIGURED"
-          Write-Host "Password:         HIDDEN"
+          Write-Host "RDP User:          NON-ADMINISTRATOR"
+          Write-Host "Firewall Rule:     ENABLED"
           Write-Host "=========================================="
 
 
       # ============================================================
-      # 6. Display RDP connection information
+      # 7. DISPLAY RDP CONNECTION INFORMATION
       # ============================================================
       - name: Display RDP Connection Information
         shell: pwsh
@@ -393,26 +468,21 @@ jobs:
           Write-Host "=========================================="
           Write-Host "          RDP ACCESS INFORMATION"
           Write-Host "=========================================="
-          Write-Host ""
 
+          Write-Host ""
           Write-Host "Address:  $env:TAILSCALE_IP"
           Write-Host "Port:     3389"
           Write-Host "Username: RDP"
           Write-Host "Password: GitHub Secret RDP_PASSWORD"
 
           Write-Host ""
-          Write-Host "Use the Tailscale IP in your"
-          Write-Host "Remote Desktop application."
-
+          Write-Host "Connect using your Android Remote Desktop app."
           Write-Host ""
           Write-Host "=========================================="
-          Write-Host "       DO NOT SHARE THIS IP PUBLICLY"
-          Write-Host "=========================================="
-          Write-Host ""
 
 
       # ============================================================
-      # 7. Keep runner alive
+      # 8. KEEP RUNNER ALIVE
       # ============================================================
       - name: Maintain RDP Session
         shell: pwsh
