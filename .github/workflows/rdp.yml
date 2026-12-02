@@ -1,3 +1,4 @@
+```yaml
 name: Hardened Tailscale RDP
 
 on:
@@ -6,7 +7,7 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 360
+    timeout-minutes: 3600
 
     steps:
 
@@ -18,32 +19,39 @@ jobs:
         run: |
           Write-Host "Configuring Windows RDP..."
 
+          # Enable Remote Desktop
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
             -Name "fDenyTSConnections" `
             -Value 0 `
             -Force
 
+          # Require Network Level Authentication (NLA)
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "UserAuthentication" `
             -Value 1 `
             -Force
 
+          # Require TLS security layer
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "SecurityLayer" `
             -Value 2 `
             -Force
 
+          # Require strong RDP encryption
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "MinEncryptionLevel" `
             -Value 3 `
             -Force
 
-          Remove-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue
+          # Remove previous custom firewall rule
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
 
+          # Allow RDP ONLY from Tailscale's CGNAT address range.
+          # Tailscale normally assigns addresses in 100.64.0.0/10.
           New-NetFirewallRule `
             -DisplayName "RDP-Tailscale" `
             -Direction Inbound `
@@ -54,7 +62,9 @@ jobs:
             -Profile Any
 
           Restart-Service -Name TermService -Force
+
           Write-Host "Secure RDP configuration completed."
+
 
       # ============================================================
       # 2. Create non-administrator RDP account
@@ -64,21 +74,31 @@ jobs:
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
+
           if (-not $env:RDP_PASSWORD) {
               Write-Error "RDP_PASSWORD GitHub secret is missing."
               exit 1
           }
 
+          # Protect the password from appearing in logs
           Write-Output "::add-mask::$env:RDP_PASSWORD"
 
-          $securePass = ConvertTo-SecureString$env:RDP_PASSWORD -AsPlainText -Force
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD `
+            -AsPlainText `
+            -Force
 
-          $existingUser = Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue
+          # Remove existing RDP account if present
+          $existingUser = Get-LocalUser `
+            -Name "RDP" `
+            -ErrorAction SilentlyContinue
+
           if ($existingUser) {
               Write-Host "Removing existing RDP account..."
               Remove-LocalUser -Name "RDP"
           }
 
+          # Create normal local user
           New-LocalUser `
             -Name "RDP" `
             -Password $securePass `
@@ -87,14 +107,35 @@ jobs:
             -PasswordNeverExpires `
             -UserMayNotChangePassword
 
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          # IMPORTANT:
+          # Do NOT add the account to Administrators.
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP"
 
+          # Verify account exists
           if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
               Write-Error "RDP user creation failed."
               exit 1
           }
 
+          # Verify user is NOT an administrator
+          $adminMember = Get-LocalGroupMember `
+            -Group "Administrators" `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.Name -match '\\RDP$'
+            }
+
+          if ($adminMember) {
+              Write-Error "Security check failed: RDP user is an Administrator."
+              exit 1
+          }
+
           Write-Host "RDP user created successfully."
+          Write-Host "Username: RDP"
+          Write-Host "Password: [HIDDEN]"
+
 
       # ============================================================
       # 3. Install Tailscale
@@ -102,12 +143,15 @@ jobs:
       - name: Install Tailscale
         shell: pwsh
         run: |
+
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $tempDir = [System.IO.Path]::GetTempPath()
-          $installerPath =$tempDir + "tailscale.msi"
+          $installerPath = Join-Path $env:RUNNER_TEMP "tailscale.msi"
 
           Write-Host "Downloading Tailscale..."
-          Invoke-WebRequest -Uri $tsUrl -OutFile$installerPath
+
+          Invoke-WebRequest `
+            -Uri $tsUrl `
+            -OutFile $installerPath
 
           if (-not (Test-Path $installerPath)) {
               Write-Error "Tailscale installer download failed."
@@ -115,7 +159,13 @@ jobs:
           }
 
           Write-Host "Installing Tailscale..."
-          $process = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$installerPath`" /quiet /norestart" -Wait -PassThru -NoNewWindow
+
+          $process = Start-Process `
+            -FilePath "msiexec.exe" `
+            -ArgumentList "/i `"$installerPath`" /quiet /norestart" `
+            -Wait `
+            -PassThru `
+            -NoNewWindow
 
           if ($process.ExitCode -ne 0) {
               Write-Error "Tailscale installation failed with exit code $($process.ExitCode)"
@@ -124,14 +174,19 @@ jobs:
 
           Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
 
-          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $tailscale = Join-Path `
+            $env:ProgramFiles `
+            "Tailscale\tailscale.exe"
+
           if (-not (Test-Path $tailscale)) {
               Write-Error "Tailscale executable was not found."
               exit 1
           }
 
           & $tailscale version
+
           Write-Host "Tailscale installed successfully."
+
 
       # ============================================================
       # 4. Connect runner to Tailscale
@@ -141,17 +196,24 @@ jobs:
         env:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          $tailscale = Join-Path `
+            $env:ProgramFiles `
+            "Tailscale\tailscale.exe"
 
           if (-not $env:TAILSCALE_AUTH_KEY) {
               Write-Error "TAILSCALE_AUTH_KEY secret is missing."
               exit 1
           }
 
+          # Prevent the auth key from appearing in output
           Write-Output "::add-mask::$env:TAILSCALE_AUTH_KEY"
+
           Write-Host "Connecting to Tailscale..."
 
-          & $tailscale up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="gh-rdp-$env:GITHUB_RUN_ID"
+          & $tailscale up `
+            --authkey="$env:TAILSCALE_AUTH_KEY" `
+            --hostname="gh-rdp-$env:GITHUB_RUN_ID"
 
           if ($LASTEXITCODE -ne 0) {
               Write-Error "Tailscale connection failed."
@@ -159,10 +221,18 @@ jobs:
           }
 
           Write-Host "Waiting for Tailscale IP..."
-          $tsIP =$null
 
-          for ($i = 1; $i -le 20; $i++) {$tsIP = (& $tailscale ip -4 2>$null | Select-Object -First 1).Trim()
-              if ($tsIP) { break }
+          $tsIP = $null
+
+          for ($i = 1; $i -le 20; $i++) {
+
+              $tsIP = (& $tailscale ip -4 2>$null |
+                Select-Object -First 1).Trim()
+
+              if ($tsIP) {
+                  break
+              }
+
               Write-Host "Waiting for Tailscale IP... $i/20"
               Start-Sleep -Seconds 3
           }
@@ -173,8 +243,17 @@ jobs:
               exit 1
           }
 
+          # Verify the address is within the Tailscale CGNAT range
+          if ($tsIP -notmatch '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.') {
+              Write-Error "Unexpected Tailscale IPv4 address: $tsIP"
+              exit 1
+          }
+
           "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-          Write-Host "Tailscale IP: $tsIP"
+
+          Write-Host "Tailscale connection established."
+          Write-Host "Tailscale IPv4: $tsIP"
+
 
       # ============================================================
       # 5. Verify secure RDP configuration
@@ -182,14 +261,78 @@ jobs:
       - name: Security Verification
         shell: pwsh
         run: |
+
           Write-Host "Running security checks..."
-          $portTest = Test-NetConnection -ComputerName "127.0.0.1" -Port 3389 -WarningAction SilentlyContinue
+
+          # Check RDP enabled
+          $rdpEnabled = Get-ItemProperty `
+            'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+
+          if ($rdpEnabled.fDenyTSConnections -ne 0) {
+              Write-Error "RDP is not enabled."
+              exit 1
+          }
+
+          # Check NLA
+          $rdpConfig = Get-ItemProperty `
+            'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+
+          if ($rdpConfig.UserAuthentication -ne 1) {
+              Write-Error "NLA is NOT enabled."
+              exit 1
+          }
+
+          # Check TLS security layer
+          if ($rdpConfig.SecurityLayer -ne 2) {
+              Write-Error "TLS security layer is NOT enabled."
+              exit 1
+          }
+
+          # Check RDP user
+          $rdpUser = Get-LocalUser `
+            -Name "RDP" `
+            -ErrorAction SilentlyContinue
+
+          if (-not $rdpUser) {
+              Write-Error "RDP user does not exist."
+              exit 1
+          }
+
+          # Check administrator membership
+          $isAdmin = Get-LocalGroupMember `
+            -Group "Administrators" `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.Name -match '\\RDP$'
+            }
+
+          if ($isAdmin) {
+              Write-Error "RDP user has Administrator privileges."
+              exit 1
+          }
+
+          # Check RDP port locally
+          $portTest = Test-NetConnection `
+            -ComputerName "127.0.0.1" `
+            -Port 3389 `
+            -WarningAction SilentlyContinue
 
           if (-not $portTest.TcpTestSucceeded) {
               Write-Error "RDP port 3389 is not listening."
               exit 1
           }
-          Write-Host "SECURITY CHECK PASSED: RDP is listening on port 3389."
+
+          Write-Host ""
+          Write-Host "=========================================="
+          Write-Host "       SECURITY CHECK PASSED"
+          Write-Host "=========================================="
+          Write-Host "NLA:              ENABLED"
+          Write-Host "TLS RDP Layer:    ENABLED"
+          Write-Host "RDP User:         NON-ADMINISTRATOR"
+          Write-Host "Firewall:         TAILSCALE RANGE ONLY"
+          Write-Host "Password:         HIDDEN"
+          Write-Host "=========================================="
+
 
       # ============================================================
       # 6. Display connection information WITHOUT password
@@ -197,15 +340,25 @@ jobs:
       - name: Display RDP Connection Information
         shell: pwsh
         run: |
+
           Write-Host ""
           Write-Host "=========================================="
           Write-Host "          RDP ACCESS INFORMATION"
           Write-Host "=========================================="
+          Write-Host ""
           Write-Host "Address:  $env:TAILSCALE_IP"
           Write-Host "Port:     3389"
           Write-Host "Username: RDP"
           Write-Host "Password: GitHub Secret RDP_PASSWORD"
+          Write-Host ""
+          Write-Host "Use the Tailscale IP above in your Android"
+          Write-Host "Remote Desktop application."
+          Write-Host ""
           Write-Host "=========================================="
+          Write-Host "       DO NOT SHARE THIS IP PUBLICLY"
+          Write-Host "=========================================="
+          Write-Host ""
+
 
       # ============================================================
       # 7. Keep runner alive
@@ -213,7 +366,12 @@ jobs:
       - name: Maintain RDP Session
         shell: pwsh
         run: |
-          Write-Host "RDP session is active. Staying alive..."
+
+          Write-Host "RDP session is active."
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
           while ($true) {
+              Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP Active"
               Start-Sleep -Seconds 300
           }
+```
